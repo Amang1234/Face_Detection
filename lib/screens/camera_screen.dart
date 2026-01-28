@@ -26,6 +26,10 @@ class _CameraScreenState extends State<CameraScreen> {
 
   bool _isInitialized = false;
   bool _isProcessing = false;
+  bool _autoCaptured = false;
+  int _liveFrameCount = 0;
+
+  static const int _requiredLiveFrames = 6; // ~0.6 sec
 
   LivenessResult? _livenessResult;
   Face? _detectedFace;
@@ -56,30 +60,48 @@ class _CameraScreenState extends State<CameraScreen> {
 
   void _startImageStream() {
     _cameraService.controller?.startImageStream((CameraImage image) async {
+      if (!mounted || _autoCaptured) return;
       if (_isProcessing) return;
+
       _isProcessing = true;
 
       try {
         final faces = await _cameraService.detectFaces(image);
 
-        if (faces.isNotEmpty) {
-          final face = faces.first;
-          final result = _livenessService.analyzeLiveness(face, image);
+        if (faces.isEmpty) {
+          _liveFrameCount = 0;
+          _isProcessing = false;
+          return;
+        }
 
-          setState(() {
-            _detectedFace = face;
-            _livenessResult = result;
-            _statusMessage = "${result.message}\n${result.displayMessage}";
-          });
+        final face = faces.first;
+        final result = _livenessService.analyzeLiveness(face, image);
+
+        if (!mounted) return;
+
+        setState(() {
+          _detectedFace = face;
+          _livenessResult = result;
+          _statusMessage = "${result.message}\n${result.displayMessage}";
+        });
+
+        // 🟢 GREEN → AUTO CAPTURE
+        if (result.isLive) {
+          _liveFrameCount++;
+
+          if (_liveFrameCount >= _requiredLiveFrames) {
+            _autoCaptured = true;
+
+            // VERY IMPORTANT
+            await _cameraService.controller?.stopImageStream();
+
+            await _captureAndProcess();
+          }
         } else {
-          setState(() {
-            _detectedFace = null;
-            _livenessResult = null;
-            _statusMessage = 'No face detected';
-          });
+          _liveFrameCount = 0;
         }
       } catch (e) {
-        print("Face detection error: $e");
+        debugPrint("Auto capture error: $e");
       }
 
       _isProcessing = false;
@@ -87,24 +109,41 @@ class _CameraScreenState extends State<CameraScreen> {
   }
 
   Future<void> _captureAndProcess() async {
-    if (_detectedFace == null) {
-      _showMessage("No face detected");
-      return;
-    }
-
-    if (_livenessResult == null || !_livenessResult!.isLive) {
-      _showMessage("Please blink or move to confirm liveness");
-      return;
-    }
-
-    await _cameraService.controller?.stopImageStream();
-
-    if (widget.mode == AuthMode.enroll) {
-      _showEnrollDialog();
-    } else {
-      _performAuthentication();
+    try {
+      if (widget.mode == AuthMode.enroll) {
+        final file = await _cameraService.controller!.takePicture();
+        await _authService.enrollUser("User", _detectedFace!);
+        Navigator.pop(context, file.path);
+      } else {
+        final user = await _authService.authenticate(_detectedFace!);
+        Navigator.pop(context);
+      }
+    } catch (e) {
+      _autoCaptured = false;
+      _liveFrameCount = 0;
+      _startImageStream();
     }
   }
+
+  // Future<void> _captureAndProcess() async {
+  //   if (_detectedFace == null) {
+  //     _showMessage("No face detected");
+  //     return;
+  //   }
+
+  //   if (_livenessResult == null || !_livenessResult!.isLive) {
+  //     _showMessage("Please blink or move to confirm liveness");
+  //     return;
+  //   }
+
+  //   await _cameraService.controller?.stopImageStream();
+
+  //   if (widget.mode == AuthMode.enroll) {
+  //     _showEnrollDialog();
+  //   } else {
+  //     _performAuthentication();
+  //   }
+  // }
 
   Future<void> _showEnrollDialog() async {
     try {
@@ -228,8 +267,8 @@ class _CameraScreenState extends State<CameraScreen> {
                   right: 0,
                   child: Center(
                     child: Container(
-                      width: 250,
-                      height: 250,
+                      width: 300,
+                      height: 300,
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
                         border: Border.all(
@@ -279,25 +318,25 @@ class _CameraScreenState extends State<CameraScreen> {
                 ),
 
                 /// Capture / Verify button
-                Positioned(
-                  bottom: 140,
-                  left: 0,
-                  right: 0,
-                  child: Center(
-                    child: FloatingActionButton.extended(
-                      onPressed: (_livenessResult?.isLive ?? false)
-                          ? _captureAndProcess
-                          : null,
-                      backgroundColor: (_livenessResult?.isLive ?? false)
-                          ? Colors.green
-                          : Colors.grey,
-                      icon: const Icon(Icons.camera_alt),
-                      label: Text(
-                        widget.mode == AuthMode.enroll ? "Capture" : "Verify",
-                      ),
-                    ),
-                  ),
-                ),
+                // Positioned(
+                //   bottom: 140,
+                //   left: 0,
+                //   right: 0,
+                //   child: Center(
+                //     child: FloatingActionButton.extended(
+                //       onPressed: (_livenessResult?.isLive ?? false)
+                //           ? _captureAndProcess
+                //           : null,
+                //       backgroundColor: (_livenessResult?.isLive ?? false)
+                //           ? Colors.green
+                //           : Colors.grey,
+                //       icon: const Icon(Icons.camera_alt),
+                //       label: Text(
+                //         widget.mode == AuthMode.enroll ? "Capture" : "Verify",
+                //       ),
+                //     ),
+                //   ),
+                // ),
               ],
             )
           : const Center(child: CircularProgressIndicator()),
